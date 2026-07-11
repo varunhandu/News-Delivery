@@ -4,9 +4,7 @@ run-name: 'Calibre News Delivery: ${{ github.ref_name }}'
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 0 * * *'
-  # push:
-  #   branches: ['master']
+    - cron: '30 1 * * *'
 
 permissions:
   contents: read
@@ -19,45 +17,34 @@ jobs:
       output: converted_ebooks
       publisher: bookfere.com
       author: Calibre News Delivery
-      relay: ${{ secrets.SMTP }}
-      port: ${{ secrets.PORT }}
-      encrypt: ${{ secrets.ENCRYPT }}
-      secret: ${{ secrets.SECRET }}
-      from: ${{ secrets.FROM }}
-      to: ${{ secrets.TO }}
       ext: ${{ secrets.FORMAT || 'epub' }}
-      size: ${{ secrets.SIZE || 25 }}
+      stk_token: ${{ secrets.STK_TOKEN }}
     steps:
-      - name: Checking Variable
+      - name: Check STK Secret
         run: |
-          declare -A variables
-          declare -a absences
-          variables=(
-            'SMTP' "$relay" 'PORT' "$port" 'ENCRYPT' "$encrypt"
-            'SECRET' "$secret" 'FROM' "$from" 'TO' "$to")
-          for key in ${!variables[@]}; do
-            variable=${variables[$key]}
-            [ -n "$variable" ] || absences+=($key)
-          done
-          if [ ${#absences[@]} -gt 0 ]; then
-            variable_keys=$(echo ${absences[@]/%/,})
-            echo "Missing variable(s): ${variable_keys/%,/}"; exit 1
+          if [ -z "$stk_token" ]; then
+            echo "Missing secret: STK_TOKEN"; exit 1
           fi
+
       - name: Set up Python
         if: ${{ success() }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Calibre
+
+      - name: Install Dependencies
         if: ${{ success() }}
         run: |
+          pip install stkclient
           sudo apt-get update
           sudo apt-get install libegl1 libopengl0 libxcb-cursor0
           url=https://download.calibre-ebook.com/linux-installer.sh
           sudo -v && wget -nv -O- $url | sudo sh /dev/stdin
+
       - name: Retrieving Recipe
         if: ${{ success() }}
         uses: actions/checkout@v4
+
       - name: Checking Recipe
         if: ${{ success() }}
         run: |
@@ -94,6 +81,7 @@ jobs:
           if [ $count -eq 0 ]; then
             echo 'No recipe needs processing'; exit 1
           fi
+
       - name: Converting Ebook
         if: ${{ success() }}
         run: |
@@ -123,23 +111,32 @@ jobs:
           if [ $count -eq 0 ]; then
             echo 'No ebook needs send'; exit 1
           fi
-      - name: Sending Ebook
+
+      - name: Uploading to Kindle via STK API
         if: ${{ success() }}
         run: |
-          while read -d '' ebook_path; do
-            filename="$(basename "$ebook_path")"
-            title="${filename%.*}"
-            file_size=$(du -m "$ebook_path" | cut -f 1)
-            if [ $file_size -ge $size ]; then
-              echo "Size exceeds the limitation: $filename (${file_size}MB)"
-              continue
-            fi
-            echo "Sending: \"$filename\""
-            calibre-smtp -a "$ebook_path" -r "$relay" --port="$port" \
-              -e "${encrypt^^}" -u "$from" -p "$secret" -s "$title" \
-              "$from" "$to" "Deliver \"${title}\""
-          done < <(find "$output" -type f -name "*.${ext,,}" -print0)
-          echo "All jobs done"
+          echo "$stk_token" > client.json
+          python -c '
+          import os, glob, stkclient
+
+          # Load Amazon API token
+          with open("client.json", "r") as f:
+              client = stkclient.Client.load(f)
+
+          # Fetch owned devices registered to your account
+          devices = client.get_owned_devices()
+          serials = [d.device_serial_number for d in devices.owned_devices]
+
+          # Upload files directly via HTTPS
+          for ebook_path in glob.glob(f"{os.environ[\"output\"]}/*.{os.environ[\"ext\"].lower()}"):
+              filename = os.path.basename(ebook_path)
+              title = os.path.splitext(filename)[0]
+              print(f"Uploading directly to Amazon Kindle: {title}")
+              client.send_file(ebook_path, serials, title=title, author="Hindu")
+
+          print("All uploads completed successfully!")
+          '
+
       - name: Storing Ebook
         if: ${{ success() }}
         uses: actions/upload-artifact@v4
